@@ -1,0 +1,4 @@
+interface:
+  display_name: "osai"
+  short_description: "Turn a song into an importable osu!standard map"
+  default_prompt: "Use $osai to create an osu!standard beatmap for my song and ask me about a background."
