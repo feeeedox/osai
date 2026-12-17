@@ -15,6 +15,8 @@ sys.dont_write_bytecode = True
 from source import resolve
 from rhythm import analyze, estimate, grid
 from patterns import LEVELS, draw
+from motion import read_profile
+from learn import PROFILE
 from background import choose_background
 
 CONFIG = Path(__file__).resolve().parents[1] / 'config.json'
@@ -112,9 +114,11 @@ Combo4 : 180,148,255
 
 def build(args, folder):
     author = mapper_name(args.config, args.author)
+    profile = read_profile(args.profile.expanduser())
     song = resolve(args, folder)
     print(f'Song             {song.artist} – {song.title}')
     print(f'Mapped by        {author}')
+    print(f'Movement style   {args.style}')
     choose_background(song, args.background)
     a = analyze(song.audio)
     timing = song.timing
@@ -134,7 +138,7 @@ def build(args, folder):
     seed = int.from_bytes(hashlib.sha256((song.artist+'\n'+song.title).encode()).digest()[:8],'big') + args.seed
     maps = {}
     for name in dict.fromkeys(args.levels):
-        objects, breaks = draw(ticks,name,a.duration,seed,timing)
+        objects, breaks = draw(ticks,name,a.duration,seed,timing,args.style,profile)
         maps[f'{base} [{name}].osu'] = write_map(song,audio,name,objects,breaks,preview,lines,author)
     archive = folder/'result.osz'
     with ZipFile(archive,'w') as z:
@@ -176,8 +180,13 @@ def main():
                     help='Explicitly approve a YouTube background search for this map only')
     bg.add_argument('--skip-background-search', dest='background', action='store_const', const=False,
                     help='Skip the prompt and keep any embedded background')
-    parser.add_argument('--levels',type=str.title,nargs='+',choices=LEVELS,default=list(LEVELS),
-                        help='Select one or more difficulties (default: all four)')
+    parser.add_argument('--levels',type=str.title,nargs='+',choices=LEVELS,
+                        default=['Easy','Normal','Hard','Insane'],
+                        help='Select difficulties (default: Easy through Insane)')
+    parser.add_argument('--style', choices=['balanced','jumps'], default='balanced',
+                        help='Use balanced patterns or wider jumps on Hard and above')
+    parser.add_argument('--profile', type=Path, default=PROFILE,
+                        help='Use a JSON movement profile produced by learn.py')
     parser.add_argument('--artist', help='Override the song artist')
     parser.add_argument('--title', help='Override the song title')
     parser.add_argument('--bpm',type=float,help='Set a constant tempo for the entire map')

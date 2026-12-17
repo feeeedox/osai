@@ -1,7 +1,8 @@
 """Beat selection, phrasing, slider construction and playfield layout for osu!standard."""
+from collections import defaultdict
 from dataclasses import dataclass
-from math import cos, sin, pi, hypot, sqrt, atan2
 from random import Random
+from motion import Pen, distance, inside, read_profile
 
 
 @dataclass(frozen=True)
@@ -17,35 +18,55 @@ class Level:
 
 LEVELS = {
     'Easy': Level(2, 2.8, 2, 4, 1.15, 100, 440),
-    'Normal': Level(3, 3.2, 4, 5.5, 1.35, 122, 300),
-    'Hard': Level(5, 3.7, 6, 8, 1.55, 162, 162),
-    'Insane': Level(6, 4, 8, 9.2, 1.75, 201, 88),
+    'Normal': Level(3, 3.2, 4, 5.5, 1.35, 130, 245),
+    'Hard': Level(5, 3.7, 6, 8, 1.55, 159, 134),
+    'Insane': Level(6, 4, 8, 9.2, 1.75, 195, 88),
+    'Expert': Level(6, 4.2, 8.6, 9.5, 1.85, 239, 82),
+    'Extreme': Level(6, 4.4, 9.2, 9.8, 1.95, 292, 77),
 }
 
 
 def select(ticks, name, duration):
     level = LEVELS[name]
     candidates = []
+    # Credit recurring accents even if a single hit is quieter. Compare the
+    # same metric position in the two adjacent bars, within a tempo section.
+    positions = {(n.bar, n.sub): n for n in ticks}
+    intensity = {'Insane': 0, 'Expert': 1, 'Extreme': 2}.get(name, 0)
     for tick in ticks:
         t, hit, energy = tick.t, tick.hit, tick.energy
         if t < 100 or t > duration-120 or energy < .045 or (energy < .19 and hit < .82):
             continue
         sub = tick.sub
+        neighbors = [positions.get((tick.bar+i, sub)) for i in (-1, 1)]
+        repeat = sum(1 for n in neighbors if n and abs(n.beat-tick.beat)<1 and n.hit>.56)
+        accent = hit + .09*repeat
         down = sub == 0
         beat = sub % 4 == 0
         if name == 'Easy':
-            use = sub % 8 == 0 or (beat and hit > 1.1 and tick.loud)
+            use = sub % 8 == 0 or (beat and accent > 1.1 and tick.loud)
         elif name == 'Normal':
-            use = beat and (down or hit > .42 or (energy > .45 and sub == 8))
-            use |= sub % 4 == 2 and hit > 1.05
+            use = beat and (down or accent > .43 or (energy > .45 and sub == 8))
+            use |= sub % 4 == 2 and accent > 1.14
+            # At high BPM, make room for a sustained note instead of forcing
+            # a tiny jump immediately after the tail of a half-beat slider.
+            if tick.beat < 365 and sub%8 == 4 and (not tick.loud or tick.bar%2):
+                use = False
         elif name == 'Hard':
             use = beat and (down or hit > .25 or energy > .52)
-            use |= sub % 4 == 2 and hit > (.43 if tick.loud else .64)
-            use |= sub % 2 == 1 and hit > 1.06
+            use |= sub % 4 == 2 and accent > (.58 if tick.loud else .76)
+            use |= sub % 2 == 1 and hit > 1.16 and repeat > 0
         else:
             use = beat and (down or hit > .2 or energy > .46)
-            use |= sub % 4 == 2 and (hit > .39 or (tick.loud and energy > .56))
-            use |= sub % 2 == 1 and hit > (.74 if tick.loud else .93)
+            use |= sub % 4 == 2 and (accent > .52-.09*intensity or (tick.loud and energy > .55))
+            # Sixteenths belong to a burst. Require evidence on both sides
+            # instead of scattering isolated pickups through a slower phrase.
+            if sub % 2:
+                left = positions.get((tick.bar, sub-1))
+                right = positions.get((tick.bar, sub+1), positions.get((tick.bar+1, 0)))
+                threshold = (1.04 if tick.loud else 1.20)-.19*intensity
+                supported = left and right and min(left.hit,right.hit)>.30
+                use = accent > threshold and (supported or hit>1.38)
         if use:
             priority = .64*down + .53*beat + .16*(sub%2==0) + hit + .12*tick.bass
             candidates.append((priority,tick))
@@ -56,7 +77,7 @@ def select(ticks, name, duration):
         if all(abs(tick.t-chosen[b].t)>=level.min_gap for b in (bucket-1,bucket,bucket+1) if b in chosen):
             chosen[bucket] = tick
     selected = sorted(chosen.values(),key=lambda x:x.t)
-    if name in ('Hard','Insane'):
+    if name in ('Hard','Insane','Expert','Extreme'):
         # Leave space for a slider over selected pairs of eighth notes.
         def sustain(i, n):
             if not i or i+1 == len(selected) or n.sub%8 != 2:
@@ -64,100 +85,47 @@ def select(ticks, name, duration):
             prev, nex = selected[i-1], selected[i+1]
             if abs(n.t-prev.t-n.beat/2)>1 or abs(nex.t-n.t-n.beat/2)>1:
                 return False
-            phrasing = (n.bar + n.sub//8) % (2 if name=='Hard' else 3)
-            return phrasing==0 and (n.hit < prev.hit or n.hit < .9)
+            phrase = (n.bar + n.sub//8) % (2 + intensity)
+            return phrase==0 and (n.hit < prev.hit or n.hit < .9)
         selected = [n for i,n in enumerate(selected) if not sustain(i,n)]
     if len(selected)<3:
         raise ValueError(f'Too few accents for {name}. Check the timing.')
     return selected
 
 
-def move(p, angle, distance):
-    return round(p[0]+cos(angle)*distance), round(p[1]+sin(angle)*distance)
+def phrasing(notes):
+    """Match repeated bar rhythms, without tying movement to absolute positions."""
+    bars = defaultdict(list)
+    for n in notes:
+        bars[n.bar].append(n.sub)
+    return {i: tuple(subs) for i, subs in bars.items()}
 
 
-def inside(p):
-    return 40 <= p[0] <= 472 and 40 <= p[1] <= 344
+def should_slide(n, gap, name, model, rng, run):
+    # The examples include slider drills. Limit their influence on ordinary songs.
+    if run >= (2 if name in ('Easy','Normal') else 3) or gap < n.beat-1:
+        return False
+    long = gap >= 1.4*n.beat
+    rate = model['slider_long' if long else 'slider_beat']
+    chance = .75*rate if long else .57*rate
+    if name in ('Easy','Normal'):
+        chance *= .66
+    if n.hit > 1.15:
+        chance -= .13
+    if n.sub % 8 == 0:
+        chance += .11
+    return rng.random() < chance
 
 
-def distance(p,q):
-    return hypot(p[0]-q[0],p[1]-q[1])
-
-
-class Pen:
-    """Trace arcs or zigzags, scoring alternate turns against recent paths and borders."""
-    def __init__(self, level, seed):
-        self.level = level
-        self.rng = Random(seed)
-        self.angle = self.rng.random()*2*pi
-        self.pos = (256,192)
-        self.recent = []
-        self.end = -5000
-
-    def head(self,tick,combo,index):
-        dt = tick.t-self.end
-        rng = self.rng
-        if combo:
-            self.turn = rng.choice([.44,.68,1.08,1.58,2.06]) * rng.choice([-1,1])
-            self.zigzag = rng.random()<.36
-        if dt > 1600:
-            self.pos = (rng.randint(135,377),rng.randint(100,284))
-            self.angle = atan2(192-self.pos[1],256-self.pos[0])
-            self.recent = []
-            return self.pos
-        self.recent = [(points,t) for points,t in self.recent if tick.t-t<1080]
-        aim = self.angle+self.turn*(-1 if self.zigzag and index%2 else 1)
-        if dt < 155:
-            aim = self.angle+self.turn*.3
-        gap = max(80, 110-7*self.level.cs)
-        stride = self.level.spacing * (1.13 if tick.loud else .96)
-        stride *= (1.06 if combo else 1)*min(1.35,(dt/450)**.70)
-        stride = min(300,max(gap,stride))
-        choices = []
-        for j in range(32):
-            a = aim + (j-15.5)*pi/16
-            for scale in (1,.83,.68):
-                p = move(self.pos,a,max(gap,stride*scale))
-                if not inside(p):
-                    continue
-                penalty = .17*abs(j-15.5)+3*(1-scale)
-                for points,t in self.recent:
-                    d = min(distance(p,q) for q in points)
-                    penalty += max(0,gap-d)**2 * .013 * min(1,(1200-tick.t+t)/500)
-                penalty += .004*max(0,distance(p,(256,192))-165)
-                choices.append((penalty,a,p))
-        _,self.angle,self.pos = min(choices)
-        return self.pos
-
-    def slider(self,length):
-        # Quadratic Bézier with a known arc length. L is the straight variant.
-        bend = self.rng.choice([0,.27,-.27,.42,-.42])
-        chord = length/sum(sqrt(1+(2*bend*(1-2*(i+.5)/24))**2)/24 for i in range(24))
-        result = []
-        for j in range(24):
-            a = self.angle + (j-12)*pi/12
-            end = move(self.pos,a,chord)
-            control = move(move(self.pos,a,chord/2),a+pi/2,bend*chord)
-            if not (inside(control) and inside(end)):
-                continue
-            mid = tuple((s+2*c+e)/4 for s,c,e in zip(self.pos,control,end))
-            penalty = abs(j-12)*.28
-            for points,_ in self.recent:
-                penalty += max(0,76-min(distance(p,q) for p in (mid,end) for q in points))*.1
-            result.append((penalty,a,control,mid,end))
-        if not result:
-            return None
-        _,a,c,m,e = min(result)
-        path = (f'B|{c[0]}:{c[1]}|' if bend else 'L|')+f'{e[0]}:{e[1]}'
-        self.angle = a-atan2(2*bend,1)
-        self.pos = e
-        return path,m,e
-
-
-def draw(ticks,name,duration,seed,timing):
+def draw(ticks,name,duration,seed,timing,style="balanced",profile=None):
     notes = select(ticks,name,duration)
     level = LEVELS[name]
-    pen = Pen(level,seed)
+    model = profile or read_profile()
+    pen = Pen(level,seed,model,style)
+    rng = Random(seed+int(level.ar*100))
+    rhythms = phrasing(notes)
+    combo_target = 4
+    slider_run = 0
     objects,breaks = [],[]
     combo_len = 0
     last_bar = -1
@@ -169,35 +137,45 @@ def draw(ticks,name,duration,seed,timing):
         gap = next_t-t
         if i and t-pen.end >= 3200:
             breaks.append(f'2,{round(pen.end)+240},{t-1400}')
-        combo = (not i or t-pen.end>1400 or combo_len>=8 or
-                 (n.bar!=last_bar and (combo_len>=4 or n.bar%4==0)))
+        on_phrase = n.bar!=last_bar and (combo_len>=3 or n.bar%4==0 and combo_len>=2)
+        boundary = combo_len>=combo_target and (n.sub%2==0 or t-pen.end>155)
+        combo = not i or t-pen.end>1400 or combo_len>=8 or on_phrase or boundary
         if combo:
             combo_len = 0
+            combo_target = max(2, rng.choices(range(1,9), weights=model['combo'])[0])
         sound = 4 if n.loud and n.sub==0 and n.bar%4==0 else 8 if n.hit>.81 and n.sub%8==4 else 0
         extra = 4 if combo else 0
         # A sustained ending or a long release can close a phrase with a spinner.
         if (gap>=max(2100,n.beat*4) and i>1 and t-last_spin>30000 and n.energy>.34
+                and t-pen.end >= max(200, distance(pen.pos,(256,192))*215/level.spacing)
                 and (i+1==len(notes) or n.bar%4==3)):
             end = t+round(min(3200,(int(gap/n.beat)-1)*n.beat))
             if end-t>=1400:
                 objects.append(f'256,192,{t},12,0,{end},0:0:0:0:')
                 last_spin,pen.end,pen.pos = t,end,(256,192)
                 pen.recent = []
+                pen.last_dt = slider_run = 0
                 spinners += 1
                 combo_len = 8
                 continue
-        x,y = pen.head(n,combo,combo_len)
+        follow = 0
+        dt = t-pen.end
+        if dt < n.beat*.91:
+            for j in range(i+1, min(i+3,len(notes))):
+                if abs(notes[j].t-notes[j-1].t-dt)>3:
+                    break
+                follow += 1
+        motif = (rhythms[n.bar], n.sub, n.loud, n.bar%2)
+        x,y = pen.head(n, motif, follow)
         points = [(x,y)]
         pen.end = t
         slider = None
-        use_slider = gap>1.3*n.beat or n.sub%8==0 or n.hit<.68
-        if name == 'Easy':
-            use_slider = (n.bar+n.sub//8)%2==0 and (n.hit<1.25 or n.bar%4==0)
-        if (gap >= n.beat-1 and use_slider
-                and (i+1<len(notes) or n.energy>.35)):
+        use_slider = should_slide(n,gap,name,model,rng,slider_run)
+        if use_slider and (i+1<len(notes) or n.energy>.35):
             beats = 1.5 if gap>=2.45*n.beat else 1 if gap>=1.49*n.beat else .5
             length = beats*level.speed*100
-            if (t+beats*n.beat<duration-80 and gap-beats*n.beat>=max(130,level.min_gap*.65)
+            release = {'Easy': 250, 'Normal': 178}.get(name, 130)
+            if (t+beats*n.beat<duration-80 and gap-beats*n.beat>=release
                     and not any(t<red<t+beats*n.beat for red,_,_ in timing)):
                 slider = pen.slider(length)
         if slider:
@@ -206,7 +184,9 @@ def draw(ticks,name,duration,seed,timing):
             pen.end += beats*n.beat
             objects.append(f'{x},{y},{t},{2+extra},0,{curve},1,{length:g},{sound}|0,0:0|0:0,0:0:0:0:')
             sliders += 1
+            slider_run += 1
         else:
+            slider_run = 0
             objects.append(f'{x},{y},{t},{1+extra},{sound},0:0:0:0:')
         if pen.end>next_t-1 or not inside((x,y)):
             raise ValueError(f'Invalid hit object at {t} ms.')

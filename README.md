@@ -63,14 +63,40 @@ Codex asks about the background separately. One answer covers all difficulties i
 
 ## Timing and difficulty
 
-The default set includes Easy, Normal, Hard and Insane. These are pattern presets. Actual star ratings depend on the song and the resulting objects.
+The default set includes Easy, Normal, Hard and Insane. Add Expert and Extreme for a six-level set. Actual star ratings depend on the song and the resulting objects.
+
+```sh
+python3 scripts/map.py "Song.ogg" --levels Easy Normal Hard Insane Expert Extreme --style jumps
+```
 
 | Option | Effect |
 | --- | --- |
 | `--levels Normal Hard` | Generate only the listed difficulties. |
 | `--seed 2` | Change the movement patterns. |
+| `--style balanced` | Use the default spacing and phrasing. |
+| `--style jumps` | Widen jumps on Hard and above while keeping fast bursts compact. |
+| `--profile my-style.json` | Use a locally trained movement profile for this run. |
 | `--artist "Artist" --title "Song"` | Correct the song metadata. |
 | `--bpm 155 --offset 120` | Set a constant 155 BPM with a downbeat at 120 ms. |
 | `--retime` | Analyze the audio again instead of using the source archive's timing. |
 
 For a new audio file, osai estimates a steady 4/4 pulse. For an existing archive, it can reuse multiple timing sections. Check the result in the osu! editor, especially for live recordings and tempo changes. Use `python3 scripts/map.py --help` for the full list of options.
+
+## Learn from reference beatmaps
+
+The bundled [movement profile](scripts/style.json) comes from 21 charts across 10 recordings in Mizu's Jump Training sets 1 and 2. They emphasize jumps and include dedicated slider drills. I keep Easy and Normal more restrained and limit consecutive sliders so a practice drill doesn't take over a whole song.
+
+The trainer measures distances and turns in evenly spaced runs, how often a turn continues in the same direction, combo lengths and slider use. It gives each recording equal weight and splits that weight between its variants. The profile stores aggregate statistics. It contains no music, images, individual object sequences or absolute positions.
+
+The generator uses the song's accents to select notes. Repeated rhythms can bring back a familiar shape. During fast sequences it checks upcoming steps to avoid awkward turns near an edge.
+
+To try a different style, use your own local osu!standard maps. This example trains a separate profile and uses it for one song.
+
+```sh
+python3 scripts/learn.py "Practice.osz" "Another map.osu" --out my-style.json
+python3 scripts/map.py "Song.ogg" --profile my-style.json --seed 2
+```
+
+Each run fits a new profile from the supplied inputs. Include previous references if you want to keep their influence. The trainer needs at least 30 turns between evenly timed steps of 135–260 ms. It skips duplicate object layouts, other game modes and charts tagged as generated. Omit `--out` to print the statistics without writing a file.
+
+Compare the same song and seed with and without the new profile. Try a song outside the training set too. Once you like the result, replace `scripts/style.json` in the copy you run. This updates local pattern generation without training the language model.
